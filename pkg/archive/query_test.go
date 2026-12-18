@@ -22,7 +22,7 @@ func TestParseQuery(t *testing.T) {
 		{query: "SELECT * FROM t1 JOIN t2 USING (id) WHERE id < 10", wantErr: "exactly one table"},
 		{query: "SELECT * FROM t1, t2 WHERE t1.id < 10", wantErr: "exactly one table"},
 		{query: "SELECT * FROM (SELECT * FROM t1) AS s WHERE id < 10", wantErr: "not a subquery"},
-		{query: "SELECT * FROM other.t1 WHERE id < 10", wantErr: "without a schema"},
+		{query: "SELECT * FROM other.t1 WHERE id < 10"}, // Config.validate checks the schema
 		{query: "SELECT * FROM", wantErr: "could not parse"},
 		{query: "SELECT * FROM t1 WHERE id < 10 LIMIT 5", wantErr: "LIMIT clause"},
 		{query: "SELECT id FROM t1 WHERE id < 10 GROUP BY id", wantErr: "GROUP BY clause"},
@@ -124,4 +124,33 @@ func TestQueryIndexRefusesIndexMerge(t *testing.T) {
 
 	_, _, err := QueryIndex(t.Context(), tt.DB, "SELECT * FROM archive_index_merge WHERE a = 1 OR b = 1")
 	require.ErrorContains(t, err, "index merge")
+}
+
+func TestNullRejectedColumns(t *testing.T) {
+	for _, tc := range []struct {
+		where string
+		want  []string
+	}{
+		{where: "a < 5", want: []string{"a"}},
+		{where: "5 >= A", want: []string{"a"}},
+		{where: "t1.a = b", want: []string{"a", "b"}},
+		{where: "(a < 5 AND (b <> 'x')) AND c IS NOT NULL", want: []string{"a", "b", "c"}},
+		{where: "a BETWEEN 1 AND 5 AND b NOT IN (1, 2)", want: []string{"a", "b"}},
+		{where: "a < TIMESTAMP('2026-01-01 00:00:00') - INTERVAL 1 MONTH", want: []string{"a"}},
+		{where: "a IS NULL", want: nil},
+		{where: "a <=> 5", want: nil},
+		{where: "a < 5 OR b < 5", want: nil},
+		{where: "NOT (a IS NULL)", want: nil}, // rejects NULL, but is not read
+		{where: "IFNULL(a, 0) < 5", want: nil},
+	} {
+		t.Run(tc.where, func(t *testing.T) {
+			stmt, err := ParseQuery("SELECT * FROM t1 WHERE " + tc.where)
+			require.NoError(t, err)
+			var got []string
+			for column := range nullRejectedColumns(stmt.Where) {
+				got = append(got, column)
+			}
+			assert.ElementsMatch(t, tc.want, got)
+		})
+	}
 }

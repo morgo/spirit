@@ -11,6 +11,7 @@ import (
 	"github.com/block/spirit/pkg/parser/ast"
 	"github.com/block/spirit/pkg/parser/format"
 	"github.com/block/spirit/pkg/parser/mysql"
+	"github.com/block/spirit/pkg/parser/opcode"
 )
 
 // ParseQuery parses query, which must be a SELECT from exactly one table with
@@ -57,26 +58,24 @@ func limitingClause(stmt *ast.SelectStmt) string {
 }
 
 // queryTable returns the table the SELECT reads from, refusing joins,
-// subqueries and tables in another schema than the connection's.
-func queryTable(stmt *ast.SelectStmt) (string, error) {
+// subqueries and named partitions. The name keeps its schema, if the query
+// gives one: Config.validate checks it names the archive's database.
+func queryTable(stmt *ast.SelectStmt) (*ast.TableName, error) {
 	if stmt.From == nil || stmt.From.TableRefs.Right != nil {
-		return "", errors.New("query must select from exactly one table")
+		return nil, errors.New("query must select from exactly one table")
 	}
 	src, ok := stmt.From.TableRefs.Left.(*ast.TableSource)
 	if !ok {
-		return "", errors.New("query must select from exactly one table")
+		return nil, errors.New("query must select from exactly one table")
 	}
 	name, ok := src.Source.(*ast.TableName)
 	if !ok {
-		return "", errors.New("query must select from a table, not a subquery")
-	}
-	if name.Schema.O != "" {
-		return "", fmt.Errorf("query must name the table without a schema, found %s.%s", name.Schema.O, name.Name.O)
+		return nil, errors.New("query must select from a table, not a subquery")
 	}
 	if len(name.PartitionNames) > 0 {
-		return "", errors.New("query must not select from named partitions: the archive moves every row the WHERE clause matches")
+		return nil, errors.New("query must not select from named partitions: the archive moves every row the WHERE clause matches")
 	}
-	return name.Name.O, nil
+	return name, nil
 }
 
 // whereClause checks that MySQL accepts query, and returns its WHERE clause
@@ -113,6 +112,62 @@ func (v *subqueryFinder) Enter(in ast.Node) (ast.Node, bool) {
 
 func (v *subqueryFinder) Leave(in ast.Node) (ast.Node, bool) {
 	return in, true
+}
+
+// nullRejectingOps are the comparisons that are never true when either side
+// is NULL. NullEQ (<=>) is left out: NULL <=> NULL is true.
+var nullRejectingOps = map[opcode.Op]bool{
+	opcode.EQ: true, opcode.NE: true, opcode.LT: true, opcode.LE: true, opcode.GT: true, opcode.GE: true,
+}
+
+// nullRejectedColumns returns the columns, in lower case, in which where
+// cannot match a NULL: those a top-level conjunct of where compares, checks
+// with BETWEEN or IN, or requires IS NOT NULL. It reads only the AND of
+// where's conjuncts, so it can leave out a column that where does reject
+// NULL in, but never adds one that it does not.
+func nullRejectedColumns(where ast.ExprNode) map[string]bool {
+	columns := map[string]bool{}
+	for _, conjunct := range conjuncts(where) {
+		for _, operand := range nullRejectingOperands(conjunct) {
+			if col, ok := operand.(*ast.ColumnNameExpr); ok {
+				columns[col.Name.Name.L] = true
+			}
+		}
+	}
+	return columns
+}
+
+// conjuncts returns the expressions expr is the AND of, without parentheses.
+func conjuncts(expr ast.ExprNode) []ast.ExprNode {
+	switch e := expr.(type) {
+	case *ast.ParenthesesExpr:
+		return conjuncts(e.Expr)
+	case *ast.BinaryOperationExpr:
+		if e.Op == opcode.LogicAnd {
+			return append(conjuncts(e.L), conjuncts(e.R)...)
+		}
+	}
+	return []ast.ExprNode{expr}
+}
+
+// nullRejectingOperands returns the operands of expr that make it false or
+// unknown when they are NULL.
+func nullRejectingOperands(expr ast.ExprNode) []ast.ExprNode {
+	switch e := expr.(type) {
+	case *ast.BinaryOperationExpr:
+		if nullRejectingOps[e.Op] {
+			return []ast.ExprNode{e.L, e.R}
+		}
+	case *ast.BetweenExpr:
+		return []ast.ExprNode{e.Expr}
+	case *ast.PatternInExpr:
+		return []ast.ExprNode{e.Expr}
+	case *ast.IsNullExpr:
+		if e.Not {
+			return []ast.ExprNode{e.Expr}
+		}
+	}
+	return nil
 }
 
 // unqualifier removes the table and schema from column names. The query reads
