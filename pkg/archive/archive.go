@@ -1,5 +1,7 @@
 // Package archive moves the rows a query matches out of a table and into a
 // new table, one chunk per transaction. See docs/archive.md.
+//
+// Experimental: the API can change in any release.
 package archive
 
 import (
